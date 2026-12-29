@@ -263,9 +263,11 @@ export const API_GROUPS: ApiGroup[] = [
         method: 'DELETE',
         path: '/files/:id',
         summary: 'Trash file',
-        description: 'Soft-delete (move to trash). Restore with /files/:id/restore.',
+        description:
+          'Soft-delete (move to trash). Restore with /files/:id/restore. With permanent=true, a file already in the trash is deleted forever.',
         auth: 'apikey',
-        pathParams: [{ name: 'id', desc: 'File id', required: true }]
+        pathParams: [{ name: 'id', desc: 'File id', required: true }],
+        query: [{ name: 'permanent', desc: 'true = delete a trashed file forever' }]
       },
       {
         id: 'files-download',

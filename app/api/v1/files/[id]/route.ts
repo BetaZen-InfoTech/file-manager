@@ -13,6 +13,7 @@ import {
 } from '@/lib/http';
 import { audit } from '@/lib/audit';
 import { updateFileSchema } from '@/lib/validation';
+import { purgeTrashedFile } from '@/lib/purge';
 import { FileModel } from '@/models/File';
 import { Folder } from '@/models/Folder';
 
@@ -82,6 +83,7 @@ export async function PATCH(req: NextRequest, { params }: { params: { id: string
   return jsonOk(file);
 }
 
+// DELETE → move to trash. ?permanent=true → delete forever, only from the trash.
 export async function DELETE(req: NextRequest, { params }: { params: { id: string } }) {
   const p = await authenticate(req);
   if (!p) return unauthorized();
@@ -91,6 +93,17 @@ export async function DELETE(req: NextRequest, { params }: { params: { id: strin
   const target = await FileModel.findOne({ _id: params.id, vendorId: p.vendorId }).lean();
   if (!target) return notFound('file not found');
   if (!can(p, 'file:delete', { vendorId: p.vendorId, bucketId: String(target.bucketId) })) return forbidden();
+  if (new URL(req.url).searchParams.get('permanent') === 'true') {
+    if (target.status !== 'trashed') return badRequest('Move the file to trash before deleting it permanently');
+    if (!(await purgeTrashedFile(target._id, p.vendorId))) return notFound('file not found or not in trash');
+    await audit(p, req, {
+      action: 'file.purge',
+      resourceType: 'file',
+      resourceId: String(target._id),
+      meta: { name: target.originalName, size: target.sizeBytes }
+    });
+    return jsonOk({ ok: true, permanent: true });
+  }
   const file = await FileModel.findOneAndUpdate(
     { _id: params.id, vendorId: p.vendorId, status: { $ne: 'trashed' } },
     { $set: { status: 'trashed', deletedAt: new Date() } },

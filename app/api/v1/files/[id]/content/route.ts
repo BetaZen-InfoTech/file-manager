@@ -100,10 +100,10 @@ export async function PUT(req: NextRequest, { params }: { params: { id: string }
   (file as any).version = ((file as any).version || 1) + 1;
   await file.save();
 
-  // Reclaim the previous object once no other (non-trashed) row references it —
+  // Reclaim the previous object once no other row (trashed ones are restorable) references it —
   // same refcount guard purge-trash uses; prevents an orphan leak per edit.
   if (oldKey && oldKey !== newKey) {
-    const refs = await FileModel.countDocuments({ storageKey: oldKey, _id: { $ne: file._id }, status: { $ne: 'trashed' } });
+    const refs = await FileModel.countDocuments({ storageKey: oldKey, _id: { $ne: file._id } });
     if (refs === 0) {
       await storage.deleteObject(oldKey).catch(() => {});
       await cacheInvalidate(oldKey); // stale cached bytes for the replaced content

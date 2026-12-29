@@ -19,16 +19,26 @@ export default function TrashList({ initial }: { initial: F[] }) {
     });
   }
 
+  function deleteForever(files: F[]) {
+    const what = files.length === 1 ? `"${files[0].originalName}"` : `${files.length} files`;
+    if (!confirm(`Permanently delete ${what}? This CANNOT be undone.`)) return;
+    return run(files.map((f) => f._id), 'Deleting', 'deleted', (id) => fetch(`/api/v1/files/${id}?permanent=true`, { method: 'DELETE' }));
+  }
+
   // One at a time: files from the same deleted folder must share the folder the
   // first restore recreates, not race to create duplicates.
-  async function restore(ids: string[]) {
+  function restore(ids: string[]) {
+    return run(ids, 'Restoring', 'restored', (id) => fetch(`/api/v1/files/${id}/restore`, { method: 'POST' }));
+  }
+
+  async function run(ids: string[], verb: string, past: string, req: (id: string) => Promise<Response>) {
     setError(null);
     const ok = new Set<string>();
     let lastError = '';
     for (let i = 0; i < ids.length; i++) {
-      setBusy(`Restoring ${i + 1}/${ids.length}…`);
+      setBusy(`${verb} ${i + 1}/${ids.length}…`);
       try {
-        const res = await fetch(`/api/v1/files/${ids[i]}/restore`, { method: 'POST' });
+        const res = await req(ids[i]);
         if (res.ok) ok.add(ids[i]);
         else lastError = (await res.json().catch(() => null))?.error?.message || `HTTP ${res.status}`;
       } catch {
@@ -38,7 +48,7 @@ export default function TrashList({ initial }: { initial: F[] }) {
     setItems((p) => p.filter((f) => !ok.has(f._id)));
     setSel((s) => new Set([...s].filter((id) => !ok.has(id))));
     setBusy(null);
-    if (ok.size < ids.length) setError(`${ids.length - ok.size} of ${ids.length} file(s) could not be restored: ${lastError}`);
+    if (ok.size < ids.length) setError(`${ids.length - ok.size} of ${ids.length} file(s) could not be ${past}: ${lastError}`);
   }
 
   return (
@@ -48,6 +58,9 @@ export default function TrashList({ initial }: { initial: F[] }) {
           <span className="text-accent">{busy || `${sel.size} selected`}</span>
           <button className="btn-secondary px-2 py-1 text-[11px]" disabled={!!busy || !sel.size} onClick={() => restore([...sel])}>
             Restore selected
+          </button>
+          <button className="btn-danger px-2 py-1 text-[11px]" disabled={!!busy || !sel.size} onClick={() => deleteForever(items.filter((f) => sel.has(f._id)))}>
+            Delete forever
           </button>
           <button className="px-2 py-1 text-[11px] text-gray-400 hover:text-white" disabled={!!busy} onClick={() => setSel(new Set())}>
             Clear
@@ -98,6 +111,9 @@ export default function TrashList({ initial }: { initial: F[] }) {
                 <td>
                   <button className="text-xs text-accent hover:underline" disabled={!!busy} onClick={() => restore([f._id])}>
                     Restore
+                  </button>
+                  <button className="ml-4 text-xs text-danger hover:underline" disabled={!!busy} onClick={() => deleteForever([f])}>
+                    Delete forever
                   </button>
                 </td>
               </tr>
