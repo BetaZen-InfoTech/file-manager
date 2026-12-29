@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { Modal, CopyButton } from '@/components/Modal';
+import { walkEntry } from '@/components/UploadModal';
 
 type FileRow = {
   _id: string;
@@ -14,6 +15,20 @@ type FileRow = {
 };
 type FolderRow = { _id: string; name: string; isHidden?: boolean };
 type Crumb = { id: string | null; name: string };
+
+type UploadItem = { file: File; rel: string }; // rel may include subfolders
+
+// Load EVERY page — the API caps a page at 200, and "select all" must mean all.
+async function fetchAllFiles(url: string): Promise<FileRow[]> {
+  const byId = new Map<string, FileRow>();
+  for (let page = 1; ; page++) {
+    const r = await fetch(`${url}&limit=200&page=${page}`);
+    const j = await r.json().catch(() => null);
+    if (!r.ok || !j) throw new Error(j?.error?.message || 'Could not load files');
+    for (const f of j.items as FileRow[]) byId.set(f._id, f);
+    if (j.items.length < 200 || page * 200 >= j.total) return [...byId.values()];
+  }
+}
 
 function fmtBytes(b: number): string {
   if (!b) return '0 B';
@@ -43,14 +58,15 @@ const isText = (f: FileRow) =>
   /\.(txt|md|json|csv|xml|html?|css|js|ts|tsx|jsx|yml|yaml|sh|env|ini|conf|log)$/i.test(f.originalName);
 
 // A small folder browser used to pick a move destination.
-function MovePicker({ bucketId, onPick, onClose }: { bucketId: string; onPick: (id: string | null) => void; onClose: () => void }) {
+function MovePicker({ bucketId, exclude, onPick, onClose }: { bucketId: string; exclude: Set<string>; onPick: (id: string | null) => void; onClose: () => void }) {
   const [trail, setTrail] = useState<Crumb[]>([{ id: null, name: 'Root' }]);
   const [folders, setFolders] = useState<FolderRow[]>([]);
   const here = trail[trail.length - 1].id;
   async function load(fid: string | null) {
     const r = await fetch(`/api/v1/buckets/${bucketId}/folders?parentId=${fid ?? ''}`);
     const j = await r.json().catch(() => ({ items: [] }));
-    setFolders(r.ok ? j.items : []);
+    // A folder can't be moved into itself — don't offer it as a destination.
+    setFolders(r.ok ? j.items.filter((f: FolderRow) => !exclude.has(f._id)) : []);
   }
   useEffect(() => {
     load(here);
@@ -84,18 +100,21 @@ function MovePicker({ bucketId, onPick, onClose }: { bucketId: string; onPick: (
   );
 }
 
-export default function BucketFiles({ bucketId, initialFiles }: { bucketId: string; initialFiles: FileRow[] }) {
+export default function BucketFiles({ bucketId, initialFiles = [], rootLabel = 'Root' }: { bucketId: string; initialFiles?: FileRow[]; rootLabel?: string }) {
   const [trail, setTrail] = useState<Crumb[]>([{ id: null, name: 'Root' }]);
   const [folders, setFolders] = useState<FolderRow[]>([]);
   const [files, setFiles] = useState<FileRow[]>(initialFiles);
   const [view, setView] = useState<'grid' | 'list'>('grid');
   const [showHidden, setShowHidden] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(initialFiles.length === 0);
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [drag, setDrag] = useState(false);
+  // Selected file AND folder ids (ObjectIds, so they never collide).
   const [sel, setSel] = useState<Set<string>>(new Set());
+  const [bulk, setBulk] = useState<string | null>(null); // progress text while a bulk action runs
+  const loadSeq = useRef(0);
 
   // modals
   const [newFolder, setNewFolder] = useState<string | null>(null);
@@ -103,30 +122,41 @@ export default function BucketFiles({ bucketId, initialFiles }: { bucketId: stri
   const [active, setActive] = useState<FileRow | null>(null);
   const [activeFolder, setActiveFolder] = useState<FolderRow | null>(null);
   const [rename, setRename] = useState<{ kind: 'file' | 'folder'; id: string; name: string } | null>(null);
-  const [move, setMove] = useState<{ kind: 'file' | 'folder'; id: string } | null>(null);
+  const [move, setMove] = useState<{ kind: 'file' | 'folder'; id: string } | { kind: 'bulk' } | null>(null);
   const [edit, setEdit] = useState<{ id: string; name: string; content: string } | null>(null);
   const [props, setProps] = useState<FileRow | null>(null);
   const [link, setLink] = useState<{ type: string; url: string } | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
 
   const folderId = trail[trail.length - 1].id;
 
   async function load(fid: string | null) {
+    const seq = ++loadSeq.current; // ignore responses for a folder we've since left
     setLoading(true);
     setError(null);
     setSel(new Set());
     try {
       const hp = showHidden ? '&showHidden=true' : '';
-      const [fr, fl] = await Promise.all([
-        fetch(`/api/v1/buckets/${bucketId}/folders?parentId=${fid ?? ''}${hp}`),
-        fetch(`/api/v1/buckets/${bucketId}/files?folderId=${fid ?? ''}${hp}`)
+      const [frj, allFiles] = await Promise.all([
+        fetch(`/api/v1/buckets/${bucketId}/folders?parentId=${fid ?? ''}${hp}`).then(async (r) => {
+          const j = await r.json().catch(() => null);
+          if (!r.ok || !j) throw new Error(j?.error?.message || 'Could not load folders');
+          return j;
+        }),
+        fetchAllFiles(`/api/v1/buckets/${bucketId}/files?folderId=${fid ?? ''}${hp}`)
       ]);
-      const frj = await fr.json().catch(() => ({ items: [] }));
-      const flj = await fl.json().catch(() => ({ items: [] }));
-      setFolders(fr.ok ? frj.items : []);
-      setFiles(fl.ok ? flj.items : []);
+      if (seq !== loadSeq.current) return;
+      setFolders(frj.items);
+      setFiles(allFiles);
+    } catch (e: any) {
+      if (seq !== loadSeq.current) return;
+      // Say so instead of rendering a failed load as an empty folder.
+      setFolders([]);
+      setFiles([]);
+      setError(e?.message || 'Could not load this folder');
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   }
   useEffect(() => {
@@ -167,27 +197,53 @@ export default function BucketFiles({ bucketId, initialFiles }: { bucketId: stri
     setNewFile(null);
     load(folderId);
   }
-  async function upload(list: FileList | null) {
-    if (!list || list.length === 0) return;
+  async function upload(list: UploadItem[]) {
+    if (list.length === 0) return;
     setUploading(true);
     setError(null);
     setProgress(0);
     try {
       for (let i = 0; i < list.length; i++) {
         const fd = new FormData();
-        fd.append('file', list[i]);
+        const { file, rel } = list[i];
+        fd.append('file', file);
+        const dir = rel.split('/').slice(0, -1).join('/');
+        if (dir) fd.append('relativeDir', dir);
         if (folderId) fd.append('folderId', folderId);
         const res = await fetch(`/api/v1/buckets/${bucketId}/files`, { method: 'POST', body: fd });
-        if (!res.ok) throw new Error((await res.json().catch(() => null))?.error?.message || 'Upload failed');
+        if (!res.ok) throw new Error(`${rel}: ${(await res.json().catch(() => null))?.error?.message || 'Upload failed'}`);
         setProgress(Math.round(((i + 1) / list.length) * 100));
       }
       await load(folderId);
     } catch (e: any) {
+      await load(folderId); // show whatever did upload before the failure
       setError(e?.message || 'Upload failed');
     } finally {
       setUploading(false);
       setProgress(0);
       if (inputRef.current) inputRef.current.value = '';
+      if (folderInputRef.current) folderInputRef.current.value = '';
+    }
+  }
+  function uploadPicked(list: FileList | null) {
+    return upload(Array.from(list || []).map((file) => ({ file, rel: (file as any).webkitRelativePath || file.name })));
+  }
+  async function onDrop(e: React.DragEvent) {
+    e.preventDefault();
+    setDrag(false);
+    if (uploading) return;
+    // Read both synchronously — the DataTransfer is emptied after the first await.
+    const plain = Array.from(e.dataTransfer.files);
+    const entries = Array.from(e.dataTransfer.items)
+      .map((it: any) => it.webkitGetAsEntry?.())
+      .filter(Boolean);
+    try {
+      const walked = entries.length
+        ? (await Promise.all(entries.map((en) => walkEntry(en, '')))).flat()
+        : plain.map((file) => ({ file, rel: file.name }));
+      await upload(walked);
+    } catch (err: any) {
+      setError(err?.message || 'Could not read the dropped items');
     }
   }
   async function share(fileId: string, type: 'public' | 'temporary' | 'private') {
@@ -212,6 +268,10 @@ export default function BucketFiles({ bucketId, initialFiles }: { bucketId: stri
   }
   async function doMove(dest: string | null) {
     if (!move) return;
+    if (move.kind === 'bulk') {
+      setMove(null);
+      return moveSelected(dest);
+    }
     if (move.kind === 'file') await api(`/api/v1/files/${move.id}`, 'PATCH', { folderId: dest });
     else await api(`/api/v1/folders/${move.id}`, 'PATCH', { parentId: dest });
     setMove(null);
@@ -249,7 +309,8 @@ export default function BucketFiles({ bucketId, initialFiles }: { bucketId: stri
     load(folderId);
   }
   async function deleteFolder(f: FolderRow) {
-    const d = await api(`/api/v1/folders/${f._id}`, 'DELETE');
+    if (!confirm(`Delete "${f.name}"? All files inside it (including subfolders) move to Trash.`)) return;
+    const d = await api(`/api/v1/folders/${f._id}?recursive=true`, 'DELETE');
     setActiveFolder(null);
     if (d) load(folderId);
   }
@@ -261,17 +322,83 @@ export default function BucketFiles({ bucketId, initialFiles }: { bucketId: stri
       return n;
     });
   }
-  async function zipSelected() {
-    const d = await api(`/api/v1/buckets/${bucketId}/archive`, 'POST', { fileIds: [...sel], folderId });
-    if (d) load(folderId);
+  const selFolders = folders.filter((f) => sel.has(f._id));
+  const selFiles = files.filter((f) => sel.has(f._id));
+  const totalItems = folders.length + files.length;
+  const allSelected = totalItems > 0 && sel.size === totalItems;
+  function toggleAll() {
+    setSel(allSelected ? new Set() : new Set([...folders, ...files].map((x) => x._id)));
   }
-  async function deleteSelected() {
-    if (!confirm(`Move ${sel.size} file(s) to trash?`)) return;
-    await Promise.all([...sel].map((id) => fetch(`/api/v1/files/${id}`, { method: 'DELETE' })));
-    load(folderId);
+  // One request per selected item. Folders run one at a time (each rewrites
+  // shared folder paths); files run a few in parallel. Failures are collected
+  // and reported together rather than stopping the rest.
+  async function runBulk(
+    verb: string,
+    folderReq: (f: FolderRow) => [string, string, any?],
+    fileReq: (f: FileRow) => [string, string, any?]
+  ) {
+    const failed: string[] = [];
+    const total = selFolders.length + selFiles.length;
+    let done = 0;
+    setBulk(`${verb} 0/${total}…`);
+    async function run(name: string, [url, method, body]: [string, string, any?]) {
+      try {
+        const r = await fetch(url, {
+          method,
+          headers: body ? { 'content-type': 'application/json' } : undefined,
+          body: body ? JSON.stringify(body) : undefined
+        });
+        if (!r.ok) failed.push(`${name} (${(await r.json().catch(() => null))?.error?.message || `HTTP ${r.status}`})`);
+      } catch {
+        failed.push(`${name} (network error)`);
+      }
+      setBulk(`${verb} ${++done}/${total}…`);
+    }
+    for (const f of selFolders) await run(f.name, folderReq(f));
+    const queue = [...selFiles];
+    await Promise.all(
+      Array.from({ length: Math.min(4, queue.length) }, async () => {
+        for (let f = queue.shift(); f; f = queue.shift()) await run(f.originalName, fileReq(f));
+      })
+    );
+    await load(folderId);
+    setBulk(null);
+    if (failed.length) {
+      const more = failed.length > 5 ? ` and ${failed.length - 5} more` : '';
+      setError(`${failed.length} of ${total} item(s) failed: ${failed.slice(0, 5).join(', ')}${more}`);
+    }
+  }
+  async function zipSelected() {
+    setBulk('Zipping…');
+    const d = await api(`/api/v1/buckets/${bucketId}/archive`, 'POST', {
+      fileIds: selFiles.map((f) => f._id),
+      folderIds: selFolders.map((f) => f._id),
+      folderId
+    });
+    if (d) await load(folderId);
+    setBulk(null);
+  }
+  function moveSelected(dest: string | null) {
+    return runBulk(
+      'Moving',
+      (f) => [`/api/v1/folders/${f._id}`, 'PATCH', { parentId: dest }],
+      (f) => [`/api/v1/files/${f._id}`, 'PATCH', { folderId: dest }]
+    );
+  }
+  function deleteSelected() {
+    const what = [
+      selFolders.length && `${selFolders.length} folder(s) with everything inside`,
+      selFiles.length && `${selFiles.length} file(s)`
+    ].filter(Boolean).join(' and ');
+    if (!confirm(`Move ${what} to trash?`)) return;
+    return runBulk(
+      'Trashing',
+      (f) => [`/api/v1/folders/${f._id}?recursive=true`, 'DELETE'],
+      (f) => [`/api/v1/files/${f._id}`, 'DELETE']
+    );
   }
 
-  const empty = folders.length === 0 && files.length === 0;
+  const empty = totalItems === 0;
 
   return (
     <div className="space-y-4">
@@ -282,7 +409,7 @@ export default function BucketFiles({ bucketId, initialFiles }: { bucketId: stri
             <span key={i} className="flex items-center gap-1">
               {i > 0 && <span className="text-gray-600">/</span>}
               <button onClick={() => goCrumb(i)} className={`max-w-[140px] truncate rounded px-1.5 py-0.5 ${i === trail.length - 1 ? 'text-white' : 'text-gray-400 hover:bg-[#1c1c20] hover:text-white'}`}>
-                {i === 0 ? '🏠 Root' : c.name}
+                {i === 0 ? `🏠 ${rootLabel}` : c.name}
               </button>
             </span>
           ))}
@@ -291,8 +418,20 @@ export default function BucketFiles({ bucketId, initialFiles }: { bucketId: stri
           <button className="btn-secondary px-3 py-1.5 text-xs" onClick={() => setNewFolder('')}>＋ Folder</button>
           <button className="btn-secondary px-3 py-1.5 text-xs" onClick={() => setNewFile({ name: 'untitled.txt', content: '' })}>＋ File</button>
           <label className="btn cursor-pointer px-3 py-1.5 text-xs">
-            <input ref={inputRef} type="file" multiple className="hidden" onChange={(e) => upload(e.target.files)} disabled={uploading} />
+            <input ref={inputRef} type="file" multiple className="hidden" onChange={(e) => uploadPicked(e.target.files)} disabled={uploading} />
             {uploading ? `Uploading ${progress}%` : '⬆ Upload'}
+          </label>
+          <label className="btn-secondary cursor-pointer px-3 py-1.5 text-xs" title="Upload a whole folder with its subfolders">
+            <input
+              ref={folderInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => uploadPicked(e.target.files)}
+              disabled={uploading}
+              {...({ webkitdirectory: '' } as Record<string, string>)}
+            />
+            ⬆ Folder
           </label>
           <button className="rounded-md border border-border px-2 py-1.5 text-xs text-gray-300 hover:bg-[#1c1c20]" onClick={() => setView((v) => (v === 'grid' ? 'list' : 'grid'))}>{view === 'grid' ? '☰' : '▦'}</button>
         </div>
@@ -301,19 +440,31 @@ export default function BucketFiles({ bucketId, initialFiles }: { bucketId: stri
       {/* selection bar */}
       {sel.size > 0 && (
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-accent/30 bg-accent/5 px-3 py-2 text-xs">
-          <span className="text-accent">{sel.size} selected</span>
-          <button className="btn-secondary px-2 py-1 text-[11px]" onClick={zipSelected}>🗜️ Zip</button>
-          <button className="btn-danger px-2 py-1 text-[11px]" onClick={deleteSelected}>Trash</button>
-          <button className="px-2 py-1 text-[11px] text-gray-400 hover:text-white" onClick={() => setSel(new Set())}>Clear</button>
+          <span className="text-accent">{bulk || `${sel.size} selected`}</span>
+          <button className="btn-secondary px-2 py-1 text-[11px]" disabled={!!bulk} onClick={zipSelected}>🗜️ Zip</button>
+          <button className="btn-secondary px-2 py-1 text-[11px]" disabled={!!bulk} onClick={() => setMove({ kind: 'bulk' })}>📂 Move</button>
+          <button className="btn-danger px-2 py-1 text-[11px]" disabled={!!bulk} onClick={deleteSelected}>Trash</button>
+          <button className="px-2 py-1 text-[11px] text-gray-400 hover:text-white" disabled={!!bulk} onClick={() => setSel(new Set())}>Clear</button>
         </div>
       )}
 
       {error && <div className="rounded-md border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger">{error}</div>}
 
       <div className="flex items-center justify-between px-1">
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+        <label className="flex cursor-pointer items-center gap-2 text-xs text-gray-300">
+          <input
+            type="checkbox"
+            checked={allSelected}
+            ref={(el) => { if (el) el.indeterminate = sel.size > 0 && !allSelected; }}
+            disabled={empty || loading || !!bulk}
+            onChange={toggleAll}
+          /> Select all{totalItems > 0 && !loading ? ` (${totalItems})` : ''}
+        </label>
         <label className="flex items-center gap-2 text-xs text-gray-400">
           <input type="checkbox" checked={showHidden} onChange={(e) => setShowHidden(e.target.checked)} /> Show hidden
         </label>
+        </div>
         <button className="text-xs text-gray-400 hover:text-white" onClick={() => load(folderId)}>↻ Refresh</button>
       </div>
 
@@ -321,7 +472,7 @@ export default function BucketFiles({ bucketId, initialFiles }: { bucketId: stri
       <div
         onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
         onDragLeave={() => setDrag(false)}
-        onDrop={(e) => { e.preventDefault(); setDrag(false); upload(e.dataTransfer.files); }}
+        onDrop={onDrop}
         className={`min-h-[200px] rounded-xl border-2 border-dashed p-3 transition ${drag ? 'border-accent bg-accent/5' : 'border-border'}`}
       >
         {loading ? (
@@ -334,7 +485,8 @@ export default function BucketFiles({ bucketId, initialFiles }: { bucketId: stri
         ) : view === 'grid' ? (
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
             {folders.map((f) => (
-              <div key={f._id} className={`group relative rounded-xl border border-border bg-panel p-4 text-center transition hover:border-accent/50 hover:bg-[#16161a] ${f.isHidden ? 'opacity-60' : ''}`}>
+              <div key={f._id} className={`group relative rounded-xl border p-4 text-center transition hover:border-accent/50 hover:bg-[#16161a] ${sel.has(f._id) ? 'border-accent bg-accent/10' : 'border-border bg-panel'} ${f.isHidden ? 'opacity-60' : ''}`}>
+                <input type="checkbox" aria-label={`Select folder ${f.name}`} className="absolute left-2 top-2 h-4 w-4 cursor-pointer" checked={sel.has(f._id)} disabled={!!bulk} onChange={() => toggleSel(f._id)} />
                 <button className="flex w-full flex-col items-center gap-2" onClick={() => openFolder(f)}>
                   <span className="text-3xl">📁</span>
                   <span className="line-clamp-2 break-all text-xs text-gray-200">{f.name}</span>
@@ -343,8 +495,8 @@ export default function BucketFiles({ bucketId, initialFiles }: { bucketId: stri
               </div>
             ))}
             {files.map((f) => (
-              <div key={f._id} className={`group relative rounded-xl border border-border bg-panel p-4 text-center transition hover:border-accent/50 hover:bg-[#16161a] ${f.isHidden ? 'opacity-60' : ''}`}>
-                <input type="checkbox" className="absolute left-1.5 top-1.5 opacity-0 group-hover:opacity-100 checked:opacity-100" checked={sel.has(f._id)} onChange={() => toggleSel(f._id)} />
+              <div key={f._id} className={`group relative rounded-xl border p-4 text-center transition hover:border-accent/50 hover:bg-[#16161a] ${sel.has(f._id) ? 'border-accent bg-accent/10' : 'border-border bg-panel'} ${f.isHidden ? 'opacity-60' : ''}`}>
+                <input type="checkbox" aria-label={`Select ${f.originalName}`} className="absolute left-2 top-2 h-4 w-4 cursor-pointer" checked={sel.has(f._id)} disabled={!!bulk} onChange={() => toggleSel(f._id)} />
                 <button className="flex w-full flex-col items-center gap-2" onClick={() => setActive(f)}>
                   <span className="text-3xl">{fileIcon(f.mimeType, f.originalName)}</span>
                   <span className="line-clamp-2 break-all text-xs text-gray-200">{f.originalName}</span>
@@ -356,7 +508,8 @@ export default function BucketFiles({ bucketId, initialFiles }: { bucketId: stri
         ) : (
           <div className="divide-y divide-border/60">
             {folders.map((f) => (
-              <div key={f._id} className="flex items-center gap-3 px-2 py-2.5 hover:bg-[#16161a]">
+              <div key={f._id} className={`flex items-center gap-3 px-2 py-2.5 hover:bg-[#16161a] ${sel.has(f._id) ? 'bg-accent/10' : ''} ${f.isHidden ? 'opacity-60' : ''}`}>
+                <input type="checkbox" aria-label={`Select folder ${f.name}`} checked={sel.has(f._id)} disabled={!!bulk} onChange={() => toggleSel(f._id)} />
                 <button className="flex flex-1 items-center gap-3 text-left" onClick={() => openFolder(f)}>
                   <span className="text-lg">📁</span>
                   <span className="truncate text-sm text-gray-200">{f.name}</span>
@@ -365,8 +518,8 @@ export default function BucketFiles({ bucketId, initialFiles }: { bucketId: stri
               </div>
             ))}
             {files.map((f) => (
-              <div key={f._id} className={`flex items-center gap-3 px-2 py-2.5 hover:bg-[#16161a] ${f.isHidden ? 'opacity-60' : ''}`}>
-                <input type="checkbox" checked={sel.has(f._id)} onChange={() => toggleSel(f._id)} />
+              <div key={f._id} className={`flex items-center gap-3 px-2 py-2.5 hover:bg-[#16161a] ${sel.has(f._id) ? 'bg-accent/10' : ''} ${f.isHidden ? 'opacity-60' : ''}`}>
+                <input type="checkbox" aria-label={`Select ${f.originalName}`} checked={sel.has(f._id)} disabled={!!bulk} onChange={() => toggleSel(f._id)} />
                 <span className="text-lg">{fileIcon(f.mimeType, f.originalName)}</span>
                 <button className="flex-1 truncate text-left text-sm text-gray-200" onClick={() => setActive(f)}>{f.originalName}</button>
                 <span className="hidden text-xs text-gray-500 sm:block">{fmtBytes(f.sizeBytes)}</span>
@@ -433,7 +586,7 @@ export default function BucketFiles({ bucketId, initialFiles }: { bucketId: stri
           <div className="grid grid-cols-2 gap-2">
             <button className="btn-secondary text-sm" onClick={() => setRename({ kind: 'folder', id: activeFolder._id, name: activeFolder.name })}>Rename</button>
             <button className="btn-secondary text-sm" onClick={() => setMove({ kind: 'folder', id: activeFolder._id })}>Move</button>
-            <button className="btn-danger col-span-2 text-sm" onClick={() => deleteFolder(activeFolder)}>Delete (must be empty)</button>
+            <button className="btn-danger col-span-2 text-sm" onClick={() => deleteFolder(activeFolder)}>Trash folder + contents</button>
           </div>
         )}
       </Modal>
@@ -445,8 +598,8 @@ export default function BucketFiles({ bucketId, initialFiles }: { bucketId: stri
       </Modal>
 
       {/* move */}
-      <Modal open={!!move} onClose={() => setMove(null)} title="Move to folder" size="sm">
-        {move && <MovePicker bucketId={bucketId} onPick={doMove} onClose={() => setMove(null)} />}
+      <Modal open={!!move} onClose={() => setMove(null)} title={move?.kind === 'bulk' ? `Move ${sel.size} item(s) to…` : 'Move to folder'} size="sm">
+        {move && <MovePicker bucketId={bucketId} exclude={move.kind === 'bulk' ? sel : new Set([move.id])} onPick={doMove} onClose={() => setMove(null)} />}
       </Modal>
 
       {/* edit text */}

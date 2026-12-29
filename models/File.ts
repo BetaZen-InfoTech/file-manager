@@ -53,7 +53,9 @@ const FileSchema = new Schema(
     uploadSource: { type: String, enum: ['ui', 'api'], default: 'ui' },
     apiKeyId: { type: Schema.Types.ObjectId, ref: 'ApiKey', default: null },
 
-    deletedAt: { type: Date, default: null }
+    deletedAt: { type: Date, default: null },
+    // Full folder path at the time its folder was deleted — lets restore rebuild it.
+    trashedPath: { type: String, default: null }
   },
   { timestamps: true }
 );

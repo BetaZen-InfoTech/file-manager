@@ -19,6 +19,7 @@ import {
 import { audit } from '@/lib/audit';
 import { storage, objectKey } from '@/lib/storage';
 import { vendorFolderKeyById } from '@/lib/vendor-folder';
+import { cleanRelativeDir, ensureFolderPath, folderFullPath } from '@/lib/folder-tree';
 import { checkQuota, incrementUsage } from '@/lib/quota';
 import { safeSearchRegExp } from '@/lib/search';
 import { md5, sha256 } from '@/lib/crypto';
@@ -67,7 +68,7 @@ export async function GET(req: NextRequest, { params }: { params: { bid: string 
 
   const [items, total] = await Promise.all([
     FileModel.find(filter)
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 }) // _id tie-break keeps pages from overlapping
       .skip((page - 1) * limit)
       .limit(limit)
       .lean(),
@@ -132,6 +133,7 @@ export async function POST(req: NextRequest, { params }: { params: { bid: string
   // valid id would silently attach the file to another bucket/vendor's folder.
   const folderIdRaw = form.get('folderId');
   let folderId: mongoose.Types.ObjectId | null = null;
+  let folderPath = ''; // full path of the destination folder, '' = bucket root
   if (typeof folderIdRaw === 'string' && folderIdRaw.trim()) {
     if (!isObjectIdHex(folderIdRaw)) return badRequest('invalid folderId');
     const parentFolder = await Folder.findOne({
@@ -139,15 +141,34 @@ export async function POST(req: NextRequest, { params }: { params: { bid: string
       vendorId: p.vendorId,
       bucketId: bucket._id
     })
-      .select('_id')
+      .select('_id name path')
       .lean();
     if (!parentFolder) return badRequest('folder not found in this bucket');
     folderId = parentFolder._id as any;
+    folderPath = folderFullPath(parentFolder);
+  }
+  // Whole-folder uploads: "relativeDir" ("photos/2026") is recreated as bucket
+  // folders beneath folderId.
+  const relativeDirRaw = form.get('relativeDir');
+  if (typeof relativeDirRaw === 'string' && relativeDirRaw.trim()) {
+    const relativeDir = cleanRelativeDir(relativeDirRaw);
+    if (relativeDir === null) return badRequest('invalid relativeDir');
+    if (relativeDir) {
+      if (!can(p, 'folder:create', { vendorId: p.vendorId, bucketId: params.bid })) return forbidden();
+      folderPath = `${folderPath}/${relativeDir}`;
+      folderId = (await ensureFolderPath(
+        p.vendorId,
+        String(bucket._id),
+        folderPath,
+        new Map(),
+        p.userId || null
+      )) as any;
+    }
   }
   // Destination path within the bucket's server folder (default root "/"). The
   // file is mirrored to /var/www/vendors/<username>/<bucket>/<path>/<name> so it
   // shows in the file manager.
-  const pathField = String(form.get('path') || '/');
+  const pathField = String(form.get('path') || folderPath || '/');
   const tagsRaw = form.get('tags');
   const metadataRaw = form.get('metadata');
   const tags =

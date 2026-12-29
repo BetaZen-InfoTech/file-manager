@@ -35,7 +35,7 @@ let idc = 0;
 const nextId = () => `u${++idc}-${Math.floor(performance.now())}`;
 
 // Recursively walk a dropped FileSystemEntry (file or directory).
-async function walkEntry(entry: any, prefix: string): Promise<{ file: File; rel: string }[]> {
+export async function walkEntry(entry: any, prefix: string): Promise<{ file: File; rel: string }[]> {
   if (entry.isFile) {
     const file: File = await new Promise((res, rej) => entry.file(res, rej));
     return [{ file, rel: prefix + file.name }];

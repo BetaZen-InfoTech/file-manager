@@ -13,6 +13,15 @@ interface Entry {
   mtime: string;
   isHidden: boolean;
   symlinkTarget?: string;
+  isEmpty?: boolean;
+}
+
+/** A bucket shown as a folder at the top of the root listing. */
+export interface BucketMount {
+  id: string;
+  name: string;
+  fileCount: number;
+  storageBytes: number;
 }
 
 interface TrashItem {
@@ -54,7 +63,17 @@ const isEditable = (name: string) =>
 // The trash root itself is never shown as a normal folder — use the Trash view.
 const TRASH_DIRS = new Set(['.trash', '.fs-trash']);
 
-export default function FsExplorer({ apiBase, initialPath }: { apiBase: string; initialPath?: string }) {
+export default function FsExplorer({
+  apiBase,
+  initialPath,
+  buckets = [],
+  onOpenBucket
+}: {
+  apiBase: string;
+  initialPath?: string;
+  buckets?: BucketMount[];
+  onOpenBucket?: (b: BucketMount) => void;
+}) {
   const [cwd, setCwd] = useState('');
   const [parent, setParent] = useState('');
   const [home, setHome] = useState('');
@@ -267,7 +286,16 @@ export default function FsExplorer({ apiBase, initialPath }: { apiBase: string; 
     setMenu({ x, y, entry });
   }
 
-  const shown = entries.filter((e) => (showHidden || !e.isHidden) && !TRASH_DIRS.has(e.name));
+  const mounts = cwd === '/' ? buckets : [];
+  const mountNames = new Set(mounts.map((b) => b.name));
+  const shown = entries.filter(
+    (e) =>
+      (showHidden || !e.isHidden) &&
+      !TRASH_DIRS.has(e.name) &&
+      // Creating a bucket used to leave an empty same-named folder here; next to
+      // the real bucket it only looks like the bucket's files are missing.
+      !(e.type === 'dir' && e.isEmpty && mountNames.has(e.name))
+  );
   const allSelected = shown.length > 0 && shown.every((e) => sel.has(e.name));
   const segs = cwd === '/' ? [] : cwd.split('/').filter(Boolean);
 
@@ -299,9 +327,20 @@ export default function FsExplorer({ apiBase, initialPath }: { apiBase: string; 
           })}
         </div>
 
-        <label className="flex items-center gap-2 text-xs text-gray-400">
-          <input type="checkbox" checked={showHidden} onChange={(e) => setShowHidden(e.target.checked)} /> Show hidden
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+        <label className="flex cursor-pointer items-center gap-2 text-xs text-gray-300">
+          <input
+            type="checkbox"
+            checked={allSelected}
+            ref={(el) => { if (el) el.indeterminate = sel.size > 0 && !allSelected; }}
+            disabled={!shown.length || loading}
+            onChange={(e) => setSel(e.target.checked ? new Set(shown.map((x) => x.name)) : new Set())}
+          /> Select all{shown.length > 0 && !loading ? ` (${shown.length})` : ''}
         </label>
+        <label className="flex items-center gap-2 text-xs text-gray-400">
+          <input type="checkbox" checked={showHidden} onChange={(e) => { setShowHidden(e.target.checked); setSel(new Set()); }} /> Show hidden
+        </label>
+        </div>
       </div>
 
       {sel.size > 0 && (
@@ -327,6 +366,7 @@ export default function FsExplorer({ apiBase, initialPath }: { apiBase: string; 
                 <input
                   type="checkbox"
                   checked={allSelected}
+                  disabled={!shown.length}
                   onChange={(e) => setSel(e.target.checked ? new Set(shown.map((x) => x.name)) : new Set())}
                   title="Select all"
                 />
@@ -340,7 +380,26 @@ export default function FsExplorer({ apiBase, initialPath }: { apiBase: string; 
           </thead>
           <tbody>
             {loading && <tr><td colSpan={6} className="px-3 py-8 text-center text-gray-500">Loading…</td></tr>}
-            {!loading && shown.length === 0 && <tr><td colSpan={6} className="px-3 py-8 text-center text-gray-500">Empty directory.</td></tr>}
+            {!loading &&
+              mounts.map((b) => (
+                <tr key={`bucket-${b.id}`} className="border-b border-border/60 hover:bg-[#16161a]">
+                  <td className="px-3 py-2" />
+                  <td className="px-3 py-2">
+                    <button className="flex items-center gap-2 text-left" onClick={() => onOpenBucket?.(b)}>
+                      <span>🪣</span>
+                      <span className="truncate text-gray-200">{b.name}</span>
+                      <span className="chip">bucket</span>
+                    </button>
+                  </td>
+                  <td className="px-3 py-2 font-mono text-xs text-gray-400">{fmtBytes(b.storageBytes)}</td>
+                  <td className="hidden px-3 py-2 text-xs text-gray-500 sm:table-cell">{b.fileCount} file{b.fileCount === 1 ? '' : 's'}</td>
+                  <td className="hidden px-3 py-2 md:table-cell" />
+                  <td className="px-3 py-2 text-right">
+                    <button className="text-xs text-accent hover:underline" onClick={() => onOpenBucket?.(b)}>Open</button>
+                  </td>
+                </tr>
+              ))}
+            {!loading && shown.length === 0 && mounts.length === 0 && <tr><td colSpan={6} className="px-3 py-8 text-center text-gray-500">Empty directory.</td></tr>}
             {!loading &&
               shown.map((e) => {
                 const full = join(cwd, e.name);
@@ -356,6 +415,7 @@ export default function FsExplorer({ apiBase, initialPath }: { apiBase: string; 
                       <button className="flex items-center gap-2 text-left" onClick={() => openRow(e)}>
                         <span>{icon(e)}</span>
                         <span className="truncate text-gray-200">{e.name}</span>
+                        {isDir && mountNames.has(e.name) && <span className="text-[10px] text-gray-500">server folder</span>}
                         {e.symlinkTarget && <span className="text-[10px] text-gray-500">→ {e.symlinkTarget}</span>}
                       </button>
                     </td>

@@ -11,6 +11,7 @@ import { audit } from '@/lib/audit';
 import { extractSchema } from '@/lib/validation';
 import { storage, objectKey } from '@/lib/storage';
 import { vendorFolderKeyById } from '@/lib/vendor-folder';
+import { ensureFolderPath } from '@/lib/folder-tree';
 import { checkQuota, incrementUsage } from '@/lib/quota';
 import { sha256, md5 } from '@/lib/crypto';
 import { FileModel } from '@/models/File';
@@ -28,37 +29,6 @@ async function toBuffer(body: unknown): Promise<Buffer> {
   const chunks: Buffer[] = [];
   for await (const c of stream) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
   return Buffer.concat(chunks);
-}
-
-async function ensureFolderPath(
-  vendorId: string,
-  bucketId: string,
-  rel: string,
-  cache: Map<string, string>,
-  createdBy: any
-): Promise<string | null> {
-  // Folder.path stores the PARENT's full path (not including this folder's own
-  // name); match/create with the parent path so we reuse the app's folders
-  // instead of duplicating them with malformed paths.
-  const segs = rel.split('/').filter(Boolean);
-  let parentId: string | null = null;
-  let parentPath = '/';
-  let full = '';
-  for (const seg of segs) {
-    full = parentPath === '/' ? `/${seg}` : `${parentPath}/${seg}`;
-    const c = cache.get(full);
-    if (c) {
-      parentId = c;
-      parentPath = full;
-      continue;
-    }
-    let folder = await Folder.findOne({ vendorId, bucketId, path: parentPath, name: seg });
-    if (!folder) folder = await Folder.create({ vendorId, bucketId, name: seg, parentId, path: parentPath, createdBy });
-    parentId = String(folder._id);
-    cache.set(full, parentId);
-    parentPath = full;
-  }
-  return parentId;
 }
 
 function fullPath(path: string, name: string): string {

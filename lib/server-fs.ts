@@ -36,6 +36,7 @@ export interface FsEntry {
   mtime: string;
   isHidden: boolean;
   symlinkTarget?: string;
+  isEmpty?: boolean; // directories in the vendor's home root only
 }
 
 /** Only platform super_admins may use the server file manager. */
@@ -213,6 +214,23 @@ export function resolveInJail(home: string, rel: string): string | null {
   const abs = path.resolve(home, '.' + r);
   if (abs !== home && !abs.startsWith(home + path.sep)) return null;
   return abs;
+}
+
+/**
+ * resolveInJail for MUTATING vendor ops. With the disk driver a vendor's bucket
+ * objects physically live in <home>/buckets/<bucketId>/<fileId>/…; renaming or
+ * deleting anything there would silently break the files in their buckets, so
+ * that subtree is off-limits. Buckets are managed through the bucket API.
+ */
+export function resolveVendorWritable(home: string, rel: string): string | null {
+  const abs = resolveInJail(home, rel);
+  return abs && isBucketStore(home, abs) ? null : abs;
+}
+
+export function isBucketStore(home: string, abs: string): boolean {
+  if (env.STORAGE_DRIVER !== 'disk') return false;
+  const store = path.resolve(env.STORAGE_DISK_ROOT, 'vendors', path.basename(home), 'buckets');
+  return abs === store || abs.startsWith(store + path.sep);
 }
 
 /** Map an absolute path inside the jail back to the vendor-facing path. */

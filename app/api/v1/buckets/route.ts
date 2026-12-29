@@ -12,6 +12,7 @@ import {
 import { createBucketSchema } from '@/lib/validation';
 import { audit } from '@/lib/audit';
 import { vendorHome, resolveInJail, vendorFolderKey } from '@/lib/server-fs';
+import { storage } from '@/lib/storage';
 import fsp from 'fs/promises';
 import { Bucket } from '@/models/Bucket';
 import { Vendor } from '@/models/Vendor';
@@ -71,7 +72,8 @@ export async function POST(req: NextRequest) {
 
   // Create the bucket's folder on the vendor's server space so uploads to it show
   // in the file manager: /var/www/vendors/<username>/<bucketName>/ (best-effort).
-  try {
+  // The disk driver never writes there, so skip it — it'd be a permanently empty folder.
+  if (storage.driver !== 'disk') try {
     const home = await vendorHome(vendorFolderKey({ username: (vendor as any).username, _id: p.vendorId }));
     const dest = resolveInJail(home, '/' + bucket.name);
     if (dest) await fsp.mkdir(dest, { recursive: true });

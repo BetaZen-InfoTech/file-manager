@@ -3,7 +3,7 @@ import fsp from 'fs/promises';
 import path from 'path';
 import { badRequest, forbidden, jsonOk, unauthorized, internalError } from '@/lib/http';
 import { audit } from '@/lib/audit';
-import { requireVendorFs, resolveInJail, toRel } from '@/lib/server-fs';
+import { requireVendorFs, resolveInJail, resolveVendorWritable, toRel } from '@/lib/server-fs';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -31,12 +31,12 @@ export async function POST(req: NextRequest) {
   const relPath = form.get('path');
   let dest: string | null;
   if (typeof relPath === 'string' && relPath.trim()) {
-    dest = resolveInJail(home, relPath);
+    dest = resolveVendorWritable(home, relPath);
   } else {
     const dir = resolveInJail(home, String(form.get('dir') || '/'));
     if (!dir) return badRequest('invalid dir');
     const name = ((file as any).name || 'upload').replace(/[/\\]/g, '_');
-    dest = resolveInJail(home, toRel(home, path.join(dir, name)));
+    dest = resolveVendorWritable(home, toRel(home, path.join(dir, name)));
   }
   if (!dest) return badRequest('invalid destination');
   if (dest === home) return badRequest('invalid destination'); // never write over the jail root

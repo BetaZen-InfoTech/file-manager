@@ -175,9 +175,11 @@ export const API_GROUPS: ApiGroup[] = [
         method: 'DELETE',
         path: '/folders/:id',
         summary: 'Delete folder',
-        description: 'Delete a folder. It must be empty.',
+        description:
+          'Delete a folder. By default it must be empty (no files or subfolders). With recursive=true, every file inside it and its subfolders is moved to the trash first (also needs file:delete); restoring those files rebuilds their folders.',
         auth: 'apikey',
-        pathParams: [{ name: 'id', desc: 'Folder id', required: true }]
+        pathParams: [{ name: 'id', desc: 'Folder id', required: true }],
+        query: [{ name: 'recursive', desc: 'true = trash the contents too' }]
       },
       {
         id: 'folders-move',
@@ -232,7 +234,7 @@ export const API_GROUPS: ApiGroup[] = [
         path: '/buckets/:bid/files',
         summary: 'Upload file',
         description:
-          'Upload a file (multipart/form-data, field "file"). Optional fields: "path" — the destination folder inside the bucket (default "/"); "folderId", "tags", "metadata". The file is also written to your File Manager at /<bucket>/<path>/<filename>, so it shows up there. Returns the file id, full details, and serverPath.',
+          'Upload a file (multipart/form-data, field "file"). Optional fields: "path" — the destination folder inside the bucket (default "/"); "folderId", "relativeDir" (e.g. "photos/2026" — recreated as folders under folderId), "tags", "metadata". The file is also written to your File Manager at /<bucket>/<path>/<filename>, so it shows up there. Returns the file id, full details, and serverPath.',
         auth: 'apikey',
         multipart: true,
         pathParams: [{ name: 'bid', desc: 'Bucket id', required: true }]
